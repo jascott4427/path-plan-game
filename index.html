@@ -1,0 +1,439 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PREDATOR - Autonomous Pursuit</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: #080d16;
+    color: #dce7f5;
+    font-family: system-ui, sans-serif;
+    display: flex;
+    justify-content: center;
+    padding: 24px 12px;
+  }
+  main { width: min(100%, 850px); }
+  h1 { letter-spacing: 5px; margin-bottom: 4px; }
+  .sub { color: #8193aa; font-size: 13px; }
+  canvas {
+    display: block;
+    width: 100%;
+    background: #101b29;
+    border: 1px solid #31445c;
+    border-radius: 8px;
+    margin-top: 20px;
+  }
+  .bar {
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-top: 14px;
+    font-size: 13px;
+  }
+  button {
+    background: #19334c;
+    color: white;
+    border: 1px solid #42617e;
+    padding: 10px 18px;
+    border-radius: 5px;
+    cursor: pointer;
+  }
+  button:hover { background: #275273; }
+  #status { color: #60d9ff; }
+  .help { color: #8193aa; font-size: 12px; line-height: 1.8; }
+</style>
+</head>
+<body>
+<main>
+  <h1>PREDATOR</h1>
+  <div class="sub">AUTONOMOUS PURSUIT SIMULATION // v0.1</div>
+
+  <canvas id="game" width="720" height="480"></canvas>
+
+  <div class="bar">
+    <span id="status">STATUS: STEALTH</span>
+    <span id="timer">TIME: 0.0s</span>
+    <button onclick="resetGame()">RESTART</button>
+  </div>
+  <p class="help">
+    WASD / ARROW KEYS: Move &nbsp; | &nbsp;
+    Avoid the red surveillance bot.<br>
+    Blue = player &nbsp; Red = enemy &nbsp;
+    Yellow = enemy's last known position.
+  </p>
+</main>
+
+<script>
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+const TILE = 24;
+const COLS = 30;
+const ROWS = 20;
+
+// 1 = wall, 0 = free space
+const map = Array.from({length: ROWS}, (_, y) =>
+  Array.from({length: COLS}, (_, x) => {
+    if (x === 0 || y === 0 || x === COLS-1 || y === ROWS-1)
+      return 1;
+    return 0;
+  })
+);
+
+// Interior obstacles
+[
+ [5,3,1,8], [11,2,1,7], [17,4,1,9],
+ [23,2,1,8], [5,13,8,1], [17,15,8,1],
+ [8,10,3,1], [20,11,3,1]
+].forEach(([x,y,w,h]) => {
+  for(let j=y; j<y+h; j++)
+    for(let i=x; i<x+w; i++)
+      map[j][i] = 1;
+});
+
+const center = (x,y) => ({
+  x: x*TILE + TILE/2,
+  y: y*TILE + TILE/2
+});
+
+let player, enemy, keys, running, startTime;
+let elapsed = 0;
+let path = [];
+let replanTimer = 0;
+
+function resetGame() {
+  player = {...center(2,2), speed: 115};
+  enemy = {
+    ...center(27,17),
+    speed: 65,
+    state: "PATROL",
+    lastSeen: null,
+    direction: {x:-1,y:0},
+    patrolIndex: 0,
+    patrol: [[27,17],[27,10],[20,10],[20,3],[26,3]],
+    path: []
+  };
+  keys = {};
+  running = true;
+  startTime = performance.now();
+  elapsed = 0;
+  path = [];
+  replanTimer = 0;
+}
+
+function blocked(x,y) {
+  const gx = Math.floor(x/TILE);
+  const gy = Math.floor(y/TILE);
+  return gx < 0 || gy < 0 || gx >= COLS ||
+    gy >= ROWS || map[gy][gx] === 1;
+}
+
+function canMove(x,y) {
+  const r = 8;
+  return !blocked(x-r,y-r) &&
+         !blocked(x+r,y-r) &&
+         !blocked(x-r,y+r) &&
+         !blocked(x+r,y+r);
+}
+
+function lineOfSight(ax,ay,bx,by) {
+  const dx = bx-ax, dy = by-ay;
+  const dist = Math.hypot(dx,dy);
+  const steps = Math.ceil(dist/5);
+
+  for(let i=1; i<steps; i++) {
+    const t = i/steps;
+    if(blocked(ax+dx*t, ay+dy*t)) return false;
+  }
+  return true;
+}
+
+function detectPlayer() {
+  const dx = player.x-enemy.x;
+  const dy = player.y-enemy.y;
+  const dist = Math.hypot(dx,dy);
+
+  if(dist > 175) return false;
+
+  const dot = dx*enemy.direction.x + dy*enemy.direction.y;
+  const angle = Math.acos(
+    Math.max(-1,Math.min(1,dot/(dist || 1)))
+  );
+
+  return angle < 0.85 &&
+    lineOfSight(enemy.x,enemy.y,player.x,player.y);
+}
+
+// A* path planner
+function astar(sx,sy,gx,gy) {
+  const key = (x,y) => `${x},${y}`;
+  const open = [{
+    x:sx, y:sy, g:0,
+    f:Math.abs(gx-sx)+Math.abs(gy-sy),
+    parent:null
+  }];
+  const visited = new Set();
+
+  while(open.length) {
+    open.sort((a,b)=>a.f-b.f);
+    const cur = open.shift();
+    const k = key(cur.x,cur.y);
+
+    if(visited.has(k)) continue;
+    visited.add(k);
+
+    if(cur.x===gx && cur.y===gy) {
+      const result=[];
+      let n=cur;
+      while(n) {
+        result.unshift({x:n.x,y:n.y});
+        n=n.parent;
+      }
+      return result;
+    }
+
+    for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+      const x=cur.x+dx, y=cur.y+dy;
+      if(x<1||y<1||x>=COLS-1||y>=ROWS-1||map[y][x])
+        continue;
+
+      const nk=key(x,y);
+      if(visited.has(nk)) continue;
+
+      const g=cur.g+1;
+      open.push({
+        x,y,g,
+        f:g+Math.abs(gx-x)+Math.abs(gy-y),
+        parent:cur
+      });
+    }
+  }
+  return [];
+}
+
+function moveToward(obj, tx, ty, speed, dt) {
+  const dx=tx-obj.x, dy=ty-obj.y;
+  const dist=Math.hypot(dx,dy);
+  if(dist<2) return true;
+
+  const step=Math.min(dist,speed*dt);
+  const nx=obj.x+dx/dist*step;
+  const ny=obj.y+dy/dist*step;
+
+  if(canMove(nx,obj.y)) obj.x=nx;
+  if(canMove(obj.x,ny)) obj.y=ny;
+
+  if(dist>0) {
+    obj.direction={x:dx/dist,y:dy/dist};
+  }
+  return false;
+}
+
+function update(dt) {
+  if(!running) return;
+
+  elapsed=(performance.now()-startTime)/1000;
+
+  let vx=0,vy=0;
+  if(keys.w||keys.ArrowUp) vy--;
+  if(keys.s||keys.ArrowDown) vy++;
+  if(keys.a||keys.ArrowLeft) vx--;
+  if(keys.d||keys.ArrowRight) vx++;
+
+  const mag=Math.hypot(vx,vy);
+  if(mag) {
+    vx/=mag; vy/=mag;
+    const nx=player.x+vx*player.speed*dt;
+    const ny=player.y+vy*player.speed*dt;
+    if(canMove(nx,player.y)) player.x=nx;
+    if(canMove(player.x,ny)) player.y=ny;
+  }
+
+  // Enemy perception
+  if(detectPlayer()) {
+    enemy.state="CHASE";
+    enemy.lastSeen={x:player.x,y:player.y};
+  } else if(enemy.state==="CHASE") {
+    enemy.state="SEARCH";
+  }
+
+  // Replan periodically instead of every frame
+  replanTimer-=dt;
+  if(replanTimer<=0) {
+    replanTimer=0.35;
+
+    let target;
+
+    if(enemy.state==="CHASE") {
+      target={
+        x:Math.floor(player.x/TILE),
+        y:Math.floor(player.y/TILE)
+      };
+    } else if(enemy.state==="SEARCH" && enemy.lastSeen) {
+      target={
+        x:Math.floor(enemy.lastSeen.x/TILE),
+        y:Math.floor(enemy.lastSeen.y/TILE)
+      };
+    } else {
+      const p=enemy.patrol[enemy.patrolIndex];
+      target={x:p[0],y:p[1]};
+    }
+
+    enemy.path=astar(
+      Math.floor(enemy.x/TILE),
+      Math.floor(enemy.y/TILE),
+      target.x,target.y
+    );
+  }
+
+  // Follow planned path
+  if(enemy.path.length>1) {
+    const next=enemy.path[1];
+    const target=center(next.x,next.y);
+
+    if(moveToward(enemy,target.x,target.y,enemy.speed,dt)) {
+      enemy.path.shift();
+    }
+  } else if(enemy.state==="PATROL") {
+    const p=enemy.patrol[enemy.patrolIndex];
+    const target=center(p[0],p[1]);
+    if(moveToward(enemy,target.x,target.y,enemy.speed,dt)) {
+      enemy.patrolIndex=(enemy.patrolIndex+1)%enemy.patrol.length;
+    }
+  } else if(enemy.state==="SEARCH" && enemy.lastSeen) {
+    const d=Math.hypot(
+      enemy.x-enemy.lastSeen.x,
+      enemy.y-enemy.lastSeen.y
+    );
+    if(d<15) {
+      enemy.state="PATROL";
+      enemy.lastSeen=null;
+    }
+  }
+
+  if(Math.hypot(player.x-enemy.x,player.y-enemy.y)<17) {
+    running=false;
+    document.getElementById("status").textContent="STATUS: CAUGHT";
+  }
+
+  document.getElementById("timer").textContent=
+    "TIME: "+elapsed.toFixed(1)+"s";
+
+  if(running) {
+    document.getElementById("status").textContent=
+      "STATUS: "+enemy.state;
+  }
+}
+
+function draw() {
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+
+  // Floor and walls
+  for(let y=0;y<ROWS;y++) {
+    for(let x=0;x<COLS;x++) {
+      ctx.fillStyle=map[y][x]?"#26374b":"#111e2d";
+      ctx.fillRect(x*TILE,y*TILE,TILE-1,TILE-1);
+    }
+  }
+
+  // Enemy field of view
+  const angle=Math.atan2(
+    enemy.direction.y,enemy.direction.x
+  );
+
+  ctx.save();
+  ctx.translate(enemy.x,enemy.y);
+  ctx.rotate(angle);
+  ctx.fillStyle="rgba(255,70,75,0.13)";
+  ctx.beginPath();
+  ctx.moveTo(0,0);
+  ctx.arc(0,0,175,-0.85,0.85);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+
+  // Planned path
+  if(enemy.path.length>1) {
+    ctx.strokeStyle="#ffb347";
+    ctx.lineWidth=2;
+    ctx.beginPath();
+    enemy.path.forEach((p,i)=>{
+      const c=center(p.x,p.y);
+      if(i===0) ctx.moveTo(c.x,c.y);
+      else ctx.lineTo(c.x,c.y);
+    });
+    ctx.stroke();
+  }
+
+  // Last known position
+  if(enemy.lastSeen) {
+    ctx.strokeStyle="#f5d66e";
+    ctx.lineWidth=2;
+    ctx.beginPath();
+    ctx.arc(enemy.lastSeen.x,enemy.lastSeen.y,9,0,Math.PI*2);
+    ctx.stroke();
+  }
+
+  // Player
+  ctx.fillStyle="#48caff";
+  ctx.beginPath();
+  ctx.arc(player.x,player.y,8,0,Math.PI*2);
+  ctx.fill();
+
+  // Enemy
+  ctx.fillStyle="#ff4d58";
+  ctx.beginPath();
+  ctx.arc(enemy.x,enemy.y,9,0,Math.PI*2);
+  ctx.fill();
+
+  // Direction indicator
+  ctx.strokeStyle="#fff";
+  ctx.lineWidth=2;
+  ctx.beginPath();
+  ctx.moveTo(enemy.x,enemy.y);
+  ctx.lineTo(
+    enemy.x+enemy.direction.x*16,
+    enemy.y+enemy.direction.y*16
+  );
+  ctx.stroke();
+
+  if(!running) {
+    ctx.fillStyle="rgba(0,0,0,0.7)";
+    ctx.fillRect(0,0,720,480);
+    ctx.fillStyle="#fff";
+    ctx.textAlign="center";
+    ctx.font="bold 32px system-ui";
+    ctx.fillText("YOU WERE DETECTED",360,220);
+    ctx.font="16px system-ui";
+    ctx.fillText("Press RESTART to try again",360,255);
+  }
+}
+
+let previous=0;
+function loop(now) {
+  const dt=Math.min((now-previous)/1000,0.04);
+  previous=now;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+window.addEventListener("keydown",e=>{
+  keys[e.key.length===1?e.key.toLowerCase():e.key]=true;
+  if(["ArrowUp","ArrowDown","ArrowLeft","ArrowRight"," "].includes(e.key))
+    e.preventDefault();
+});
+window.addEventListener("keyup",e=>{
+  keys[e.key.length===1?e.key.toLowerCase():e.key]=false;
+});
+
+resetGame();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
